@@ -226,7 +226,7 @@ public class SagaServiceImpl implements SagaService {
             } else {
                 log.info("Finish execute task by event {}. Transaction: {}. Time: {}ms", sagaEvent, transaction, stopWatch.getTime());
                 continuation(sagaEvent, transaction, transactionSpec, taskSpec, taskContext);
-                deleteSagaEvent(sagaEvent);
+                deleteFinishedTaskEvent(sagaEvent);
             }
         } catch (Exception e) {
             log.error("Error execute task.", e);
@@ -342,7 +342,7 @@ public class SagaServiceImpl implements SagaService {
             task,
             sagaEvent.getTaskContext());
 
-        deleteSagaEvent(sagaEvent);
+        deleteFinishedTaskEvent(sagaEvent);
     }
 
     private boolean isValidSpec(SagaEvent sagaEvent, DraftContext context) {
@@ -352,6 +352,18 @@ public class SagaServiceImpl implements SagaService {
             return false;
         }
         return true;
+    }
+
+    /**
+     * The task is already finished here and the saga transaction may be finished too, so failed deletion
+     * must not be handled as an error of the task: it would retry the task or mark the transaction as failed.
+     */
+    private void deleteFinishedTaskEvent(SagaEvent sagaEvent) {
+        try {
+            deleteSagaEvent(sagaEvent);
+        } catch (Exception e) {
+            log.error("Task is finished, but its event {} was not deleted", sagaEvent, e);
+        }
     }
 
     private void deleteSagaEvent(SagaEvent sagaEvent) {
@@ -369,6 +381,8 @@ public class SagaServiceImpl implements SagaService {
             self().finishIterableTask(sagaEvent, transaction, transactionSpec, taskSpec, taskContext);
         } else {
             self().finishTask(sagaEvent, transaction, transactionSpec, taskSpec, taskContext, sagaEvent.getIteration());
+            // after commit of finishTask, to see tasks that were finished in parallel
+            updateTransactionStrategy.updateTransactionStatus(transaction, transactionSpec, taskContext);
         }
     }
 
@@ -384,7 +398,6 @@ public class SagaServiceImpl implements SagaService {
         generateNextEvents(sagaEvent, transaction, transactionSpec, taskSpec, taskContext);
         writeLog(sagaEvent, transaction, EVENT_END, taskSpec, taskContext, iteration);
         resendEventsForDependentTasks(transactionSpec, taskSpec, sagaEvent.getTransactionId()); // after write end log
-        updateTransactionStrategy.updateTransactionStatus(transaction, transactionSpec, taskContext);
     }
 
     @Transactional
@@ -424,6 +437,7 @@ public class SagaServiceImpl implements SagaService {
         }
         SagaEvent event = sagaEventRepository.findByTransactionIdAndTypeKeyAndIterationIsNull(transaction.getId(), sagaEvent.getTypeKey());
         self().finishTask(event, transaction, transactionSpec, taskSpec, resultTaskContext, null);
+        updateTransactionStrategy.updateTransactionStatus(transaction, transactionSpec, resultTaskContext);
         deleteSagaEvent(event);
     }
 

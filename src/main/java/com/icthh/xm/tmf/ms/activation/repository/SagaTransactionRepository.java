@@ -8,12 +8,19 @@ import java.util.Optional;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
 public interface SagaTransactionRepository extends JpaRepository<SagaTransaction, String> {
 
     Page<SagaTransaction> findAllBySagaTransactionState(SagaTransactionState sagaTransactionState, Pageable pageable);
 
     long countByCreateDateBeforeAndSagaTransactionState(Instant date, SagaTransactionState state);
+
+    @Modifying
+    @Query("UPDATE SagaTransaction t SET t.sagaTransactionState = 'FINISHED' WHERE t.id = :id AND t.sagaTransactionState = 'NEW'")
+    int markAsFinished(@Param("id") String id);
 
     Optional<SagaTransaction> findByKey(String key);
 

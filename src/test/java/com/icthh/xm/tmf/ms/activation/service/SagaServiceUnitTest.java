@@ -74,6 +74,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.refEq;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -136,6 +137,7 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         sagaService.setClock(clock);
         specService.onRefresh("/config/tenants/XM/activation/activation-spec.yml", loadFile("spec/activation-spec.yml"));
         when(taskExecutor.onCheckWaitCondition(any(), any(), any())).thenReturn(true);
+        when(transactionRepository.markAsFinished(any())).thenReturn(1);
     }
 
     public static String loadFile(String path) throws IOException {
@@ -370,7 +372,7 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
 
         sagaService.onSagaEvent(sagaEvent);
 
-        verify(transactionRepository).save(refEq(transaction.setSagaTransactionState(FINISHED)));
+        verify(transactionRepository).markAsFinished(txId);
     }
 
     private void mockSaveEvent() {
@@ -435,7 +437,7 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         verify(transactionRepository).findById(eq(txId));
         verify(logRepository).findFinishLogTypeKeyAndIteration(eq(txId), eq("FIRST-PARALEL-TASK"), isNull());
         verify(logRepository).getFinishLogsTypeKeys(eq(txId), eq(allTasks));
-        verify(transactionRepository).save(refEq(mockTx(txId, FINISHED)));
+        verify(transactionRepository).markAsFinished(txId);
         verify(taskExecutor).onFinish(refEq(mockTx(txId, FINISHED)), eq(taskContext));
         verify(sagaEventRepository).existsById(sagaEvent.getId());
         verify(sagaEventRepository).deleteById(sagaEvent.getId());
@@ -725,13 +727,38 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         verify(logRepository).findLogs(eq(EVENT_END), refEq(mockTx(txId, NEW), "sagaTransactionState"), eq("SOME-OTHER-TASK"), isNull());
         verify(logRepository).save(refEq(createLog(txId, "SOME-OTHER-TASK", EVENT_END), "sagaTransaction"));
         verify(logRepository).getFinishLogsTypeKeys(eq(txId), eq(allTasks));
-        verify(transactionRepository).save(refEq(mockTx(txId, FINISHED)));
+        verify(transactionRepository).markAsFinished(txId);
         verify(taskExecutor).onFinish(refEq(mockTx(txId, FINISHED)), eq(taskContext));
         verify(sagaEventRepository).findById("eventId");
         verify(sagaEventRepository).existsById("eventId");
         verify(sagaEventRepository).deleteById("eventId");
 
         noMoreInteraction();
+    }
+
+    @Test
+    public void finishedTaskNotRetriedWhenEventDeletionFailed() {
+        when(tenantUtils.getTenantKey()).thenReturn("XM");
+        String txId = UUID.randomUUID().toString();
+        SagaTransaction transaction = mockTx(txId, NEW);
+        SagaEvent sagaEvent = new SagaEvent().setId("eventId").setTenantKey("XM")
+            .setTypeKey("SOME-OTHER-TASK")
+            .setTransactionId(txId);
+
+        when(transactionRepository.findById(txId)).thenReturn(of(transaction));
+        when(logRepository.getFinishLogsTypeKeys(eq(txId), eq(allTasks))).thenReturn(allTasks);
+        when(sagaEventRepository.findById("eventId")).thenReturn(Optional.of(sagaEvent));
+        when(sagaEventRepository.existsById("eventId")).thenReturn(true);
+        when(taskExecutor.executeTask(any(), any(), any(), any())).thenReturn(Map.of());
+        doThrow(new RuntimeException("Database is not available")).when(sagaEventRepository).deleteById("eventId");
+
+        sagaService.onSagaEvent(sagaEvent);
+
+        verify(sagaEventRepository).deleteById("eventId");
+        verify(taskExecutor).onFinish(any(), any());
+        assertEquals(FINISHED, transaction.getSagaTransactionState());
+        verify(retryService, never()).retry(any(), any(), any());
+        verify(sagaEventRepository, never()).save(any());
     }
 
     @Test
