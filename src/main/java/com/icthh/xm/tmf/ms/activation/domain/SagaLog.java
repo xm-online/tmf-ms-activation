@@ -53,11 +53,4 @@ public class SagaLog implements Serializable {
 
     @Column(name = "iterations_count")
     private Integer iterationsCount;
-
-    /**
-     * Unique key of the finish log (EVENT_END or REJECTED_BY_CONDITION): a task can be finished only once.
-     * Null for other logs and for logs written before this column was added.
-     */
-    @Column(name = "finish_key")
-    private String finishKey;
 }

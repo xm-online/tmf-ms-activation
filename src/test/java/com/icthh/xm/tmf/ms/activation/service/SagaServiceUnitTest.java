@@ -70,7 +70,6 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.refEq;
@@ -138,8 +137,6 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         sagaService.setClock(clock);
         specService.onRefresh("/config/tenants/XM/activation/activation-spec.yml", loadFile("spec/activation-spec.yml"));
         when(taskExecutor.onCheckWaitCondition(any(), any(), any())).thenReturn(true);
-        when(transactionRepository.chooseFinishEvent(any(), any())).thenReturn(1);
-        when(transactionRepository.changeState(any(), any(), any())).thenReturn(1);
     }
 
     public static String loadFile(String path) throws IOException {
@@ -151,17 +148,19 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         when(tenantUtils.getTenantKey()).thenReturn("XM");
         String txId = UUID.randomUUID().toString();
         when(transactionRepository.save(refEq(mockTx()))).thenReturn(mockTx(txId));
+        when(sagaEventRepository.save(refEq(inQueueEvent(txId, "FIRST-PARALEL-TASK", null, null), "id")))
+            .thenReturn(inQueueEvent(txId, "FIRST-PARALEL-TASK", "savedFirstTaskId", null));
+        when(sagaEventRepository.save(refEq(inQueueEvent(txId, "SECOND-PARALEL-TASK", null, null), "id")))
+            .thenReturn(inQueueEvent(txId, "SECOND-PARALEL-TASK", "savedSecondTaskId", null));
 
         sagaService.createNewSaga(mockTx());
 
         verify(transactionRepository).findByKey(anyString());
         verify(transactionRepository).save(refEq(mockTx()));
-        verify(sagaEventRepository).insert(refEq(inQueueEvent(txId, "FIRST-PARALEL-TASK", null, null), "id"));
-        verify(sagaEventRepository).insert(refEq(inQueueEvent(txId, "SECOND-PARALEL-TASK", null, null), "id"));
-        verify(eventsManager).sendEvent(eq(TEST_TYPE_KEY), refEq(inQueueEvent(txId, "FIRST-PARALEL-TASK", null, null), "id"));
-        verify(eventsManager).sendEvent(eq(TEST_TYPE_KEY), refEq(inQueueEvent(txId, "SECOND-PARALEL-TASK", null, null), "id"));
-
-        verify(sagaEventRepository, times(2)).existsById(anyString());
+        verify(sagaEventRepository).save(refEq(inQueueEvent(txId, "FIRST-PARALEL-TASK", null, null), "id"));
+        verify(sagaEventRepository).save(refEq(inQueueEvent(txId, "SECOND-PARALEL-TASK", null, null), "id"));
+        verify(eventsManager).sendEvent(eq(TEST_TYPE_KEY), refEq(inQueueEvent(txId, "FIRST-PARALEL-TASK", "savedFirstTaskId", null)));
+        verify(eventsManager).sendEvent(eq(TEST_TYPE_KEY), refEq(inQueueEvent(txId, "SECOND-PARALEL-TASK", "savedSecondTaskId", null)));
 
         noMoreInteraction();
     }
@@ -291,11 +290,7 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
 
         SagaTransaction transaction = mockTx(txId, NEW).setTypeKey(typeKey);
         when(transactionRepository.findById(txId)).thenReturn(of(transaction));
-        SagaEvent rejectedEvent = new SagaEvent().setTypeKey("REJECTED-TASK").setTransactionId(txId);
-        // the first call checks that the task is not in progress
-        when(sagaEventRepository.findByTransactionIdAndTypeKeyIn(txId, List.of("REJECTED-TASK")))
-            .thenReturn(List.of(), List.of(rejectedEvent));
-        when(sagaEventRepository.existsById(rejectedEvent.getId())).thenReturn(true);
+        when(sagaEventRepository.existsById(anyString())).thenReturn(true);
         mockSaveEvent();
 
         SagaTransactionSpec transactionSpec = specService.getTransactionSpec(transaction);
@@ -304,8 +299,24 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         generateEvent(txId, firstTaskKey, "SECOND-TASK", transaction, firstTaskSpec);
 
         verify(transactionRepository).findById(eq(txId));
-        verify(sagaEventRepository, times(2)).findByTransactionIdAndTypeKeyIn(txId, List.of("REJECTED-TASK"));
-        verify(sagaEventRepository).deleteById(rejectedEvent.getId());
+        verify(sagaEventRepository, times(2))
+            .findByTransactionIdAndTypeKey(sagaTransactionIdCaptor.capture(), sagaEventTypeKeyCaptor.capture());
+        verify(sagaEventRepository, times(1)).existsById(sagaEventIdCaptor.capture());
+        verify(sagaEventRepository, times(1)).deleteById(sagaEventToDeleteIdCaptor.capture());
+
+        List<String> transactionIds = sagaTransactionIdCaptor.getAllValues();
+        assertThat(transactionIds, hasSize(2));
+        assertEquals(txId, transactionIds.get(0));
+
+        List<String> eventsToBeDeleted = sagaEventTypeKeyCaptor.getAllValues();
+        assertThat(eventsToBeDeleted, hasSize(2));
+        assertEquals("REJECTED-TASK", eventsToBeDeleted.get(0));
+
+        List<String> eventIds = sagaEventIdCaptor.getAllValues();
+        assertThat(eventIds, hasSize(1));
+        List<String> eventsToDeleteIds = sagaEventToDeleteIdCaptor.getAllValues();
+        assertThat(eventIds, hasSize(1));
+        assertEquals(eventIds.get(0), eventsToDeleteIds.get(0));
     }
 
     private List<String> extractEventTypeKey(final List<SagaLog> started) {
@@ -356,15 +367,11 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
                 "NEXT-TASK-REJECTED-1",
                 "NEXT-TASK-REJECTED-2"
             ));
-        when(taskExecutor.executeTask(any(), any(), any(), any())).thenAnswer(invocation -> {
-            invocation.<SagaTaskSpec>getArgument(0).setNext(emptyList());
-            return Map.of();
-        });
         mockSaveEvent();
 
         sagaService.onSagaEvent(sagaEvent);
 
-        verify(transactionRepository).changeState(txId, NEW, FINISHED);
+        verify(transactionRepository).save(refEq(transaction.setSagaTransactionState(FINISHED)));
     }
 
     private void mockSaveEvent() {
@@ -390,21 +397,14 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
             .thenReturn(Optional.of(new SagaLog().setEventTypeKey("FIRST-PARALEL-TASK").setLogType(EVENT_END)));
         when(logRepository.getFinishLogsTypeKeys(eq(txId), eq(allTasks)))
             .thenReturn(List.of("FIRST-PARALEL-TASK"));
-        when(sagaEventRepository.findTypeKeysByTransactionId(txId))
-            .thenReturn(List.of("FIRST-PARALEL-TASK", "PARALEL-TASK1", "PARALEL-TASK2"));
-
-        when(sagaEventRepository.findById(sagaEvent.getId())).thenReturn(of(sagaEvent));
 
         sagaService.onSagaEvent(sagaEvent);
 
         verify(transactionRepository).findById(eq(txId));
         verify(logRepository).findFinishLogTypeKeyAndIteration(eq(txId), eq("FIRST-PARALEL-TASK"), isNull());
-        verify(logRepository, times(2)).getFinishLogsTypeKeys(eq(txId), eq(allTasks));
-        verify(sagaEventRepository).findById(sagaEvent.getId());
+        verify(logRepository).getFinishLogsTypeKeys(eq(txId), eq(allTasks));
         verify(sagaEventRepository).existsById(sagaEvent.getId());
         verify(sagaEventRepository).deleteById(sagaEvent.getId());
-
-        verify(sagaEventRepository).findTypeKeysByTransactionId(txId);
 
         noMoreInteraction();
     }
@@ -431,17 +431,13 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         when(sagaEventRepository.existsById(sagaEvent.getId()))
             .thenReturn(true);
 
-        when(sagaEventRepository.findById(sagaEvent.getId())).thenReturn(of(sagaEvent));
-
         sagaService.onSagaEvent(sagaEvent);
 
         verify(transactionRepository).findById(eq(txId));
         verify(logRepository).findFinishLogTypeKeyAndIteration(eq(txId), eq("FIRST-PARALEL-TASK"), isNull());
-        verify(logRepository, times(2)).getFinishLogsTypeKeys(eq(txId), eq(allTasks));
-        verify(transactionRepository).chooseFinishEvent(txId, sagaEvent.getId());
-        verify(transactionRepository).changeState(txId, NEW, FINISHED);
+        verify(logRepository).getFinishLogsTypeKeys(eq(txId), eq(allTasks));
+        verify(transactionRepository).save(refEq(mockTx(txId, FINISHED)));
         verify(taskExecutor).onFinish(refEq(mockTx(txId, FINISHED)), eq(taskContext));
-        verify(sagaEventRepository).findById(sagaEvent.getId());
         verify(sagaEventRepository).existsById(sagaEvent.getId());
         verify(sagaEventRepository).deleteById(sagaEvent.getId());
 
@@ -483,6 +479,8 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         when(logRepository.findFinishLogTypeKeyAndIteration(eq(txId), eq("NEXT-JOIN-TASK"), isNull())).thenReturn(Optional.empty());
         when(logRepository.getFinishLogsTypeKeys(eq(txId), eq(List.of("PARALEL-TASK1", "PARALEL-TASK2"))))
             .thenReturn(List.of("PARALEL-TASK1", "PARALEL-TASK2"));
+        when(sagaEventRepository.save(refEq(inQueueEvent(txId, "SOME-OTHER-TASK", null, "NEXT-JOIN-TASK"), "id")))
+            .thenReturn(inQueueEvent(txId, "SOME-OTHER-TASK", "saved-event" + txId, "NEXT-JOIN-TASK"));
         when(sagaEventRepository.findById("saved-event" + txId))
             .thenReturn(Optional.of(inQueueEvent(txId, "NEXT-JOIN-TASK", "saved-event" + txId, null)));
         when(sagaEventRepository.existsById("saved-event" + txId)).thenReturn(true);
@@ -499,10 +497,10 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         verify(taskExecutor).onCheckWaitCondition(sagaTaskSpec, sagaEvent, mockTx(txId));
         verify(taskExecutor).executeTask(refEq(sagaTaskSpec), refEq(sagaEvent, "id"), refEq(mockTx(txId)), refEq(continuation));
         verify(sagaEventRepository).findById("saved-event" + txId);
+        verify(sagaEventRepository).existsById("saved-event" + txId);
         verify(sagaEventRepository).deleteById("saved-event" + txId);
-        verify(sagaEventRepository, times(2)).existsById(anyString());
-        verify(sagaEventRepository).insert(refEq(inQueueEvent(txId, "SOME-OTHER-TASK", null, "NEXT-JOIN-TASK"), "id"));
-        verify(eventsManager).sendEvent(eq(TEST_TYPE_KEY), refEq(inQueueEvent(txId, "SOME-OTHER-TASK", null, "NEXT-JOIN-TASK"), "id"));
+        verify(sagaEventRepository).save(refEq(inQueueEvent(txId, "SOME-OTHER-TASK", null, "NEXT-JOIN-TASK"), "id"));
+        verify(eventsManager).sendEvent(eq(TEST_TYPE_KEY), refEq(inQueueEvent(txId, "SOME-OTHER-TASK", "saved-event" + txId, "NEXT-JOIN-TASK")));
         verify(logRepository).findLogs(eq(EVENT_END), eq(mockTx(txId, NEW)), eq("NEXT-JOIN-TASK"), isNull());
         verify(logRepository).save(refEq(createLog(txId, "NEXT-JOIN-TASK", EVENT_END)));
         verify(logRepository).getFinishLogsTypeKeys(eq(txId), eq(allTasks));
@@ -565,12 +563,8 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
     }
 
     private SagaLog createLog(String txId, String eventTypeKey, SagaLogType eventStart) {
-        SagaLog sagaLog = new SagaLog().setEventTypeKey(eventTypeKey).setCreateDate(Instant.now(clock))
+        return new SagaLog().setEventTypeKey(eventTypeKey).setCreateDate(Instant.now(clock))
             .setLogType(eventStart).setSagaTransaction(mockTx(txId));
-        if (eventStart != EVENT_START) {
-            sagaLog.setFinishKey(txId + ":" + eventTypeKey);
-        }
-        return sagaLog;
     }
 
     @Test
@@ -731,15 +725,12 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         verify(taskExecutor).onCheckWaitCondition(sagaTaskSpec, sagaEvent, mockTx(txId, FINISHED));
         verify(logRepository).findLogs(eq(EVENT_END), refEq(mockTx(txId, NEW), "sagaTransactionState"), eq("SOME-OTHER-TASK"), isNull());
         verify(logRepository).save(refEq(createLog(txId, "SOME-OTHER-TASK", EVENT_END), "sagaTransaction"));
-        verify(logRepository, times(2)).getFinishLogsTypeKeys(eq(txId), eq(allTasks));
-        verify(transactionRepository).chooseFinishEvent(txId, sagaEvent.getId());
-        verify(transactionRepository).changeState(txId, NEW, FINISHED);
+        verify(logRepository).getFinishLogsTypeKeys(eq(txId), eq(allTasks));
+        verify(transactionRepository).save(refEq(mockTx(txId, FINISHED)));
         verify(taskExecutor).onFinish(refEq(mockTx(txId, FINISHED)), eq(taskContext));
         verify(sagaEventRepository).findById("eventId");
         verify(sagaEventRepository).existsById("eventId");
         verify(sagaEventRepository).deleteById("eventId");
-
-        verify(sagaEventRepository).save(sagaEvent);
 
         noMoreInteraction();
     }
@@ -766,7 +757,7 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         verify(taskExecutor).onFinish(any(), any());
         assertEquals(FINISHED, transaction.getSagaTransactionState());
         verify(retryService, never()).retry(any(), any(), any());
-        verify(sagaEventRepository, never()).save(argThat(event -> event.getError() != null));
+        verify(sagaEventRepository, never()).save(any());
     }
 
     @Test
@@ -828,8 +819,7 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         verify(logRepository).save(refEq(createLog(txId, sagaEvent.getTypeKey(), EVENT_END), "sagaTransaction"));
         verify(sagaEventRepository).existsById(sagaEvent.getId());
         verify(sagaEventRepository).deleteById(sagaEvent.getId());
-        verify(sagaEventRepository).save(sagaEvent);
-        verify(logRepository, times(2)).getFinishLogsTypeKeys(eq(txId), eq(List.of(eventTypeKey, "SUSPEND-TASK")));
+        verify(logRepository).getFinishLogsTypeKeys(eq(txId), eq(List.of(eventTypeKey, "SUSPEND-TASK")));
 
         noMoreInteraction();
     }
@@ -853,8 +843,6 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         when(taskExecutor.executeTask(taskSpec, sagaEvent, transaction, continuation)).thenReturn(emptyMap());
         when(sagaEventRepository.findById(sagaEvent.getId())).thenReturn(Optional.of(sagaEvent));
 
-        when(sagaEventRepository.existsById(sagaEvent.getId())).thenReturn(true);
-
         sagaService.onSagaEvent(sagaEvent);
         sagaService.onSagaEvent(sagaEvent);
 
@@ -866,8 +854,6 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         verify(logRepository).findLogs(eq(EVENT_START), refEq(transaction), eq(sagaEvent.getTypeKey()), isNull());
         verify(logRepository).save(refEq(createLog(txId, sagaEvent.getTypeKey(), EVENT_START), "sagaTransaction"));
         verify(sagaEventRepository).save(mockEvent(txId, eventTypeKey, taskId).setStatus(SUSPENDED));
-
-        verify(sagaEventRepository).existsById(sagaEvent.getId());
 
         noMoreInteraction();
     }
@@ -902,8 +888,7 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
 
         verify(transactionRepository, times(2)).findByKey(eq(key));
         verify(transactionRepository, times(countTransactionWillStarted)).save(refEq(tx1));
-        verify(sagaEventRepository, times(2)).existsById(anyString());
-        verify(sagaEventRepository, times(2)).insert(any());
+        verify(sagaEventRepository, times(2)).save(any());
         verify(eventsManager, times(2)).sendEvent(any(), any());
 
         noMoreInteraction();
@@ -931,8 +916,7 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         verify(transactionRepository).findByKey(eq(tx2.getKey()));
         verify(transactionRepository).save(refEq(tx1));
         verify(transactionRepository).save(refEq(tx2));
-        verify(sagaEventRepository, times(4)).existsById(anyString());
-        verify(sagaEventRepository, times(4)).insert(any());
+        verify(sagaEventRepository, times(4)).save(any());
         verify(eventsManager, times(4)).sendEvent(any(), any());
 
         noMoreInteraction();
