@@ -612,6 +612,30 @@ public class SagaIntTest {
         assertEquals('a' * 'a' + 'c' * 'c' + 'k' * 'k', logs.get(11).getTaskContext().get("result"));
     }
 
+    @Test
+    public void testParentIsContinuedWithValuesChangedByJsonConversion() {
+        specService.onRefresh("/config/tenants/TEST_TENANT/activation/activation-spec.yml", loadFile("spec/activation-spec-loops.yml"));
+        addLep("LOOP_WITH_CHILD_TRANSACTION", "GENERATE", "return [items: ['a']]");
+        addLep("LOOP_WITH_CHILD_TRANSACTION", "LOOP", "return [item: 'a']");
+        addLep("CHILD_TRANSACTION", "CONVERT_TO_CODE", "return [:]");
+        // Long is read from json as Integer, so the event of the parent task is always dirty for hibernate
+        addLep("CHILD_TRANSACTION", "SQRT", "return [sqrt: 5L]");
+        addLep("LOOP_WITH_CHILD_TRANSACTION", "SUM", "return [result: lepContext.inArgs.sagaEvent.taskContext.contexts.sum { it.sqrt }]");
+
+        SagaTransaction saga = sagaService.createNewSaga(new SagaTransaction()
+            .setKey(UUID.randomUUID().toString())
+            .setTypeKey("LOOP_WITH_CHILD_TRANSACTION")
+            .setContext(Map.of())
+            .setSagaTransactionState(NEW)
+        );
+
+        testEventSender.startSagaProcessing();
+
+        assertEquals(FINISHED, sagaService.getByKey(saga.getKey()).getSagaTransactionState());
+        List<SagaLog> logs = sagaService.getLogsByTransaction(saga.getId());
+        assertEquals(5, logs.get(logs.size() - 1).getTaskContext().get("result"));
+    }
+
     private void addLep(String txKey, String taskKey, String body) {
         String activationFolder = "/config/tenants/TEST_TENANT/activation";
         resourceLoader.onRefresh(activationFolder + "/lep/tasks/Task$$" + txKey + "$$" + taskKey + ".groovy",

@@ -37,6 +37,7 @@ spring:
         username: activation
         password:
         hikari:
+            maximum-pool-size: 16
             auto-commit: false
     jpa:
         database-platform: com.icthh.xm.commons.migration.db.jsonb.CustomPostgreSQLDialect
