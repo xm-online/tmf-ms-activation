@@ -11,7 +11,6 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
-import org.springframework.transaction.annotation.Transactional;
 
 public interface SagaTransactionRepository extends JpaRepository<SagaTransaction, String> {
 
@@ -19,7 +18,6 @@ public interface SagaTransactionRepository extends JpaRepository<SagaTransaction
 
     long countByCreateDateBeforeAndSagaTransactionState(Instant date, SagaTransactionState state);
 
-    @Transactional
     @Modifying
     @Query("UPDATE SagaTransaction t SET t.sagaTransactionState = 'FINISHED' WHERE t.id = :id AND t.sagaTransactionState = 'NEW'")
     int markAsFinished(@Param("id") String id);

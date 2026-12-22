@@ -381,16 +381,9 @@ public class SagaServiceImpl implements SagaService {
             self().finishIterableTask(sagaEvent, transaction, transactionSpec, taskSpec, taskContext);
         } else {
             self().finishTask(sagaEvent, transaction, transactionSpec, taskSpec, taskContext, sagaEvent.getIteration());
-            sagaEvent.setTaskContext(taskContext); // if the check fails, it will be repeated with the result of the task
-            checkAfterFinish(transaction, transactionSpec, taskSpec, taskContext);
+            // after commit of finishTask, to see tasks that were finished in parallel
+            updateTransactionStrategy.updateTransactionStatus(transaction, transactionSpec, taskContext);
         }
-    }
-
-    /** Must be called after commit of finishTask: then the last of parallel tasks sees that all others are finished. */
-    private void checkAfterFinish(SagaTransaction transaction, SagaTransactionSpec transactionSpec,
-                                  SagaTaskSpec taskSpec, Map<String, Object> taskContext) {
-        resendEventsForDependentTasks(transactionSpec, taskSpec, transaction.getId());
-        updateTransactionStrategy.updateTransactionStatus(transaction, transactionSpec, taskContext);
     }
 
     private void generateNextEvents(SagaEvent sagaEvent, SagaTransaction transaction, SagaTransactionSpec transactionSpec,
@@ -402,12 +395,12 @@ public class SagaServiceImpl implements SagaService {
     @Transactional
     public void finishTask(SagaEvent sagaEvent, SagaTransaction transaction, SagaTransactionSpec transactionSpec,
                             SagaTaskSpec taskSpec, Map<String, Object> taskContext, Integer iteration) {
-        if (writeLog(sagaEvent, transaction, EVENT_END, taskSpec, taskContext, iteration)) {
-            generateNextEvents(sagaEvent, transaction, transactionSpec, taskSpec, taskContext);
-        }
+        generateNextEvents(sagaEvent, transaction, transactionSpec, taskSpec, taskContext);
+        writeLog(sagaEvent, transaction, EVENT_END, taskSpec, taskContext, iteration);
+        resendEventsForDependentTasks(transactionSpec, taskSpec, sagaEvent.getTransactionId()); // after write end log
     }
 
-    // without common transaction: end log of the iteration must be committed before count of finished iterations
+    @Transactional
     public void finishIterableTask(SagaEvent sagaEvent, SagaTransaction transaction, SagaTransactionSpec transactionSpec,
                                     SagaTaskSpec taskSpec, Map<String, Object> taskContext) {
         if (sagaEvent.getIteration() != null) {
@@ -443,11 +436,8 @@ public class SagaServiceImpl implements SagaService {
             resultTaskContext.put(LOOP_RESULT_CONTEXTS, taskContexts);
         }
         SagaEvent event = sagaEventRepository.findByTransactionIdAndTypeKeyAndIterationIsNull(transaction.getId(), sagaEvent.getTypeKey());
-        if (event == null) {
-            return; // loop is already finished by a parallel iteration
-        }
         self().finishTask(event, transaction, transactionSpec, taskSpec, resultTaskContext, null);
-        checkAfterFinish(transaction, transactionSpec, taskSpec, resultTaskContext);
+        updateTransactionStrategy.updateTransactionStatus(transaction, transactionSpec, resultTaskContext);
         deleteSagaEvent(event);
     }
 
@@ -562,8 +552,6 @@ public class SagaServiceImpl implements SagaService {
                 log.debug("Depends tasks will be checked eventually after finish \"depends\" tasks. Transaction id {}.", txId);
                 sagaEvent.setStatus(WAIT_DEPENDS_TASK);
                 sagaEventRepository.save(sagaEvent);
-                // last of the "depends" tasks could finish before this save and not resend the event
-                return getNotFinishedTasks(txId, taskSpec.getDepends()).isEmpty();
             } else {
                 retryService.retryForWaitDependsTask(sagaEvent, sagaTransaction, context.getTaskSpec());
             }
@@ -582,11 +570,7 @@ public class SagaServiceImpl implements SagaService {
         SagaTransactionSpec transactionSpec = context.getTransactionSpec();
         if (isTaskFinished(sagaEvent.getTypeKey(), context.getTxId(), sagaEvent.getIteration())) {
             log.warn("Task is already finished. Event {} skipped. Transaction {}.", sagaEvent, transaction);
-            if (sagaEvent.getIteration() == null) {
-                checkAfterFinish(transaction, transactionSpec, context.getTaskSpec(), sagaEvent.getTaskContext());
-            } else if (sagaEventRepository.existsById(sagaEvent.getId())) { // check of the loop was interrupted
-                self().finishIterableTask(sagaEvent, transaction, transactionSpec, context.getTaskSpec(), sagaEvent.getTaskContext());
-            }
+            updateTransactionStrategy.updateTransactionStatus(transaction, transactionSpec, sagaEvent.getTaskContext());
             return true;
         }
         return false;
@@ -796,7 +780,7 @@ public class SagaServiceImpl implements SagaService {
         return depends;
     }
 
-    private boolean writeLog(SagaEvent sagaEvent,
+    private void writeLog(SagaEvent sagaEvent,
                           SagaTransaction transaction,
                           SagaLogType eventType,
                           SagaTaskSpec taskSpec,
@@ -820,7 +804,6 @@ public class SagaServiceImpl implements SagaService {
         } else {
             log.warn("Saga logs already exist: {}", logs);
         }
-        return logs.isEmpty();
     }
 
     private SagaTransaction getById(String sagaTxKey) {
