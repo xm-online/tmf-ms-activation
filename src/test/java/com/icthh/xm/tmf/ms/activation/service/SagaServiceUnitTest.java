@@ -349,10 +349,6 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
                 "NEXT-TASK-REJECTED-1",
                 "NEXT-TASK-REJECTED-2"
             ));
-        when(taskExecutor.executeTask(any(), any(), any(), any())).thenAnswer(invocation -> {
-            invocation.<SagaTaskSpec>getArgument(0).setNext(emptyList());
-            return Map.of();
-        });
 
         sagaService.onSagaEvent(sagaEvent);
 
@@ -477,6 +473,7 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         verify(eventsManager).sendEvent(eq(TEST_TYPE_KEY), refEq(inQueueEvent(txId, "SOME-OTHER-TASK", null, "NEXT-JOIN-TASK"), "id"));
         verify(logRepository).findLogs(eq(EVENT_END), eq(mockTx(txId, NEW)), eq("NEXT-JOIN-TASK"), isNull());
         verify(logRepository).save(refEq(createLog(txId, "NEXT-JOIN-TASK", EVENT_END)));
+        verify(logRepository).getFinishLogsTypeKeys(eq(txId), eq(allTasks));
 
         noMoreInteraction();
     }
