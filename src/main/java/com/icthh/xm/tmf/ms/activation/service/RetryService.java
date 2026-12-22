@@ -1,5 +1,6 @@
 package com.icthh.xm.tmf.ms.activation.service;
 
+import java.util.List;
 import com.icthh.xm.commons.exceptions.EntityNotFoundException;
 import com.icthh.xm.commons.lep.LogicExtensionPoint;
 import com.icthh.xm.commons.lep.spring.LepService;
@@ -28,6 +29,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
+import static com.icthh.xm.tmf.ms.activation.domain.SagaEvent.SagaEventStatus.SUSPENDED;
+import static com.icthh.xm.tmf.ms.activation.domain.SagaEvent.SagaEventStatus.IN_QUEUE;
 import static com.google.common.base.Predicates.alwaysTrue;
 import static com.google.common.base.Predicates.not;
 import static com.icthh.xm.tmf.ms.activation.domain.SagaEvent.SagaEventStatus.FAILED;
@@ -62,6 +65,13 @@ public class RetryService {
         sagaEventRepository.findByStatus(ON_RETRY).forEach(this::doResend);
         sagaEventRepository.findByStatus(WAIT_DEPENDS_TASK).forEach(this::doResend);
         sagaEventRepository.findByStatus(WAIT_CONDITION_TASK).forEach(this::doResend);
+        sagaEventRepository.findEventsOfFinishedTasks(List.of(IN_QUEUE, SUSPENDED)).forEach(this::sendToCheckNextTasks);
+    }
+
+    /** The task will not be executed again. State of the transaction is not changed: it can be already finished. */
+    private void sendToCheckNextTasks(SagaEvent event) {
+        log.info("Task is finished, but next tasks were not checked. Send event {}", event);
+        eventsSender.sendEvent(getSagaTransaction(event.getTransactionId()).getTypeKey(), event);
     }
 
     @LogicExtensionPoint(value = "OnRetry", resolver = TaskTypeKeyResolver.class)
