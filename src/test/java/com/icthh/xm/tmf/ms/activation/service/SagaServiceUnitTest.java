@@ -74,6 +74,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.refEq;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -732,6 +733,31 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         verify(sagaEventRepository).deleteById("eventId");
 
         noMoreInteraction();
+    }
+
+    @Test
+    public void finishedTaskNotRetriedWhenEventDeletionFailed() {
+        when(tenantUtils.getTenantKey()).thenReturn("XM");
+        String txId = UUID.randomUUID().toString();
+        SagaTransaction transaction = mockTx(txId, NEW);
+        SagaEvent sagaEvent = new SagaEvent().setId("eventId").setTenantKey("XM")
+            .setTypeKey("SOME-OTHER-TASK")
+            .setTransactionId(txId);
+
+        when(transactionRepository.findById(txId)).thenReturn(of(transaction));
+        when(logRepository.getFinishLogsTypeKeys(eq(txId), eq(allTasks))).thenReturn(allTasks);
+        when(sagaEventRepository.findById("eventId")).thenReturn(Optional.of(sagaEvent));
+        when(sagaEventRepository.existsById("eventId")).thenReturn(true);
+        when(taskExecutor.executeTask(any(), any(), any(), any())).thenReturn(Map.of());
+        doThrow(new RuntimeException("Database is not available")).when(sagaEventRepository).deleteById("eventId");
+
+        sagaService.onSagaEvent(sagaEvent);
+
+        verify(sagaEventRepository).deleteById("eventId");
+        verify(taskExecutor).onFinish(any(), any());
+        assertEquals(FINISHED, transaction.getSagaTransactionState());
+        verify(retryService, never()).retry(any(), any(), any());
+        verify(sagaEventRepository, never()).save(any());
     }
 
     @Test
