@@ -45,6 +45,7 @@ spring:
         username: activation
         password: activation
         hikari:
+            maximum-pool-size: 16
             poolName: Hikari
             auto-commit: false
     jpa:
