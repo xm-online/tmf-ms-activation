@@ -38,7 +38,10 @@ public class FinishTransactionStrategy implements TransactionStatusStrategy {
     }
 
     private void runOnFinishAfterTransactionMarkedAsFinished(SagaTransaction transaction, Map<String, Object> taskContext) {
-        transactionRepository.save(transaction.setSagaTransactionState(FINISHED));
+        if (transactionRepository.markAsFinished(transaction.getId()) == 0) {
+            return; // already finished by a parallel task
+        }
+        transaction.setSagaTransactionState(FINISHED);
         taskExecutor.onFinish(transaction, taskContext);
         txFinishEventPublisher.emitEvent(transaction, taskContext);
     }

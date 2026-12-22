@@ -137,6 +137,7 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         sagaService.setClock(clock);
         specService.onRefresh("/config/tenants/XM/activation/activation-spec.yml", loadFile("spec/activation-spec.yml"));
         when(taskExecutor.onCheckWaitCondition(any(), any(), any())).thenReturn(true);
+        when(transactionRepository.markAsFinished(any())).thenReturn(1);
     }
 
     public static String loadFile(String path) throws IOException {
@@ -371,7 +372,7 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
 
         sagaService.onSagaEvent(sagaEvent);
 
-        verify(transactionRepository).save(refEq(transaction.setSagaTransactionState(FINISHED)));
+        verify(transactionRepository).markAsFinished(txId);
     }
 
     private void mockSaveEvent() {
@@ -436,7 +437,7 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         verify(transactionRepository).findById(eq(txId));
         verify(logRepository).findFinishLogTypeKeyAndIteration(eq(txId), eq("FIRST-PARALEL-TASK"), isNull());
         verify(logRepository).getFinishLogsTypeKeys(eq(txId), eq(allTasks));
-        verify(transactionRepository).save(refEq(mockTx(txId, FINISHED)));
+        verify(transactionRepository).markAsFinished(txId);
         verify(taskExecutor).onFinish(refEq(mockTx(txId, FINISHED)), eq(taskContext));
         verify(sagaEventRepository).existsById(sagaEvent.getId());
         verify(sagaEventRepository).deleteById(sagaEvent.getId());
@@ -726,7 +727,7 @@ public class SagaServiceUnitTest extends AbstractUnitTest {
         verify(logRepository).findLogs(eq(EVENT_END), refEq(mockTx(txId, NEW), "sagaTransactionState"), eq("SOME-OTHER-TASK"), isNull());
         verify(logRepository).save(refEq(createLog(txId, "SOME-OTHER-TASK", EVENT_END), "sagaTransaction"));
         verify(logRepository).getFinishLogsTypeKeys(eq(txId), eq(allTasks));
-        verify(transactionRepository).save(refEq(mockTx(txId, FINISHED)));
+        verify(transactionRepository).markAsFinished(txId);
         verify(taskExecutor).onFinish(refEq(mockTx(txId, FINISHED)), eq(taskContext));
         verify(sagaEventRepository).findById("eventId");
         verify(sagaEventRepository).existsById("eventId");
