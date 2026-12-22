@@ -183,7 +183,7 @@ public class SagaServiceImpl implements SagaService {
         SagaTransactionSpec transactionSpec = context.getTransactionSpec();
         SagaTaskSpec taskSpec = context.getTaskSpec();
 
-        writeLog(sagaEvent, transaction, EVENT_START, taskSpec, sagaEvent.getTaskContext(), sagaEvent.getIteration());
+        self().writeStartLog(sagaEvent, transaction, taskSpec);
 
         try {
             if (needRejectByDependedTasks(transaction.getId(), taskSpec)) {
@@ -226,7 +226,6 @@ public class SagaServiceImpl implements SagaService {
             } else {
                 log.info("Finish execute task by event {}. Transaction: {}. Time: {}ms", sagaEvent, transaction, stopWatch.getTime());
                 continuation(sagaEvent, transaction, transactionSpec, taskSpec, taskContext);
-                deleteFinishedTaskEvent(sagaEvent);
             }
         } catch (Exception e) {
             log.error("Error execute task.", e);
@@ -341,8 +340,6 @@ public class SagaServiceImpl implements SagaService {
             context.getTransactionSpec(),
             task,
             sagaEvent.getTaskContext());
-
-        deleteFinishedTaskEvent(sagaEvent);
     }
 
     private boolean isValidSpec(SagaEvent sagaEvent, DraftContext context) {
@@ -367,9 +364,8 @@ public class SagaServiceImpl implements SagaService {
     }
 
     private void deleteSagaEvent(SagaEvent sagaEvent) {
-        if (sagaEventRepository.existsById(sagaEvent.getId())) {
-            log.info("Delete saga event by id {}", sagaEvent.getId());
-            sagaEventRepository.deleteById(sagaEvent.getId());
+        if (sagaEventRepository.deleteEventById(sagaEvent.getId()) > 0) {
+            log.info("Deleted saga event by id {}", sagaEvent.getId());
         } else {
             log.warn("Saga event with id {} not present in db", sagaEvent.getId());
         }
@@ -379,10 +375,14 @@ public class SagaServiceImpl implements SagaService {
                               SagaTaskSpec taskSpec, Map<String, Object> taskContext) {
         if (taskSpec.isIterable()) {
             self().finishIterableTask(sagaEvent, transaction, transactionSpec, taskSpec, taskContext);
+            deleteFinishedTaskEvent(sagaEvent);
         } else {
             self().finishTask(sagaEvent, transaction, transactionSpec, taskSpec, taskContext, sagaEvent.getIteration());
-            // after commit of finishTask, to see tasks that were finished in parallel
-            updateTransactionStrategy.updateTransactionStatus(transaction, transactionSpec, taskContext);
+            if (taskSpec.getNext().isEmpty()) { // otherwise the next tasks are not finished yet and will do this check
+                // after commit of finishTask, to see tasks that were finished in parallel
+                updateTransactionStrategy.updateTransactionStatus(transaction, transactionSpec, taskContext);
+                deleteFinishedTaskEvent(sagaEvent); // only after the check: the event is needed to repeat a failed check
+            }
         }
     }
 
@@ -397,6 +397,9 @@ public class SagaServiceImpl implements SagaService {
                             SagaTaskSpec taskSpec, Map<String, Object> taskContext, Integer iteration) {
         generateNextEvents(sagaEvent, transaction, transactionSpec, taskSpec, taskContext);
         writeLog(sagaEvent, transaction, EVENT_END, taskSpec, taskContext, iteration);
+        if (!taskSpec.getNext().isEmpty()) {
+            deleteSagaEvent(sagaEvent); // nothing to repeat after commit: next events are saved in the same transaction
+        }
         resendEventsForDependentTasks(transactionSpec, taskSpec, sagaEvent.getTransactionId()); // after write end log
     }
 
@@ -421,7 +424,7 @@ public class SagaServiceImpl implements SagaService {
                 iterationCount
             );
             if (taskExecutor.continueIterableLoopCondition(taskSpec, iterableEvent, transaction)) {
-                saveAndSendEvent(transaction.getTypeKey(), iterableEvent);
+                saveAndSendEvents(transaction.getTypeKey(), List.of(iterableEvent));
             } else {
                 finishLoop(sagaEvent, transaction, transactionSpec, taskSpec);
             }
@@ -437,8 +440,10 @@ public class SagaServiceImpl implements SagaService {
         }
         SagaEvent event = sagaEventRepository.findByTransactionIdAndTypeKeyAndIterationIsNull(transaction.getId(), sagaEvent.getTypeKey());
         self().finishTask(event, transaction, transactionSpec, taskSpec, resultTaskContext, null);
-        updateTransactionStrategy.updateTransactionStatus(transaction, transactionSpec, resultTaskContext);
-        deleteSagaEvent(event);
+        if (taskSpec.getNext().isEmpty()) {
+            updateTransactionStrategy.updateTransactionStatus(transaction, transactionSpec, resultTaskContext);
+            deleteSagaEvent(event);
+        }
     }
 
     private void resendEventsForDependentTasks(SagaTransactionSpec transactionSpec, SagaTaskSpec taskSpec, String transactionId) {
@@ -680,9 +685,9 @@ public class SagaServiceImpl implements SagaService {
 
     private void generateEvents(SagaTransaction sagaTransaction, String parentTypeKey, List<SagaTaskSpec> sagaTaskSpecs,
                                 Map<String, Object> taskContext) {
-        sagaTaskSpecs.stream()
+        saveAndSendEvents(sagaTransaction.getTypeKey(), sagaTaskSpecs.stream()
             .map(task -> createEvent(sagaTransaction.getId(), parentTypeKey, task, taskContext))
-            .forEach(it -> this.saveAndSendEvent(sagaTransaction.getTypeKey(), it));
+            .collect(toList()));
     }
 
     private int generateIterableEvents(SagaTransaction sagaTransaction, String parentTypeKey, SagaTaskSpec task,
@@ -693,22 +698,19 @@ public class SagaServiceImpl implements SagaService {
         if (countOfIteration <= 0) {
             log.warn("Iterable by path {} is {}. Task {} will not be created.", iterablePath, iterable, task.getKey());
         }
-        range(0, countOfIteration).forEach(iteration ->
-                generateIterableEvent(sagaTransaction, parentTypeKey, task, taskContext, iteration, countOfIteration)
-            );
+        range(0, countOfIteration)
+            .mapToObj(iteration -> createIterableEvent(sagaTransaction.getId(), parentTypeKey, task, taskContext, iteration, countOfIteration))
+            .forEach(it -> saveAndSendEvents(sagaTransaction.getTypeKey(), List.of(it)));
         return countOfIteration;
     }
 
-    private void generateIterableEvent(SagaTransaction sagaTransaction, String parentTypeKey, SagaTaskSpec task,
-                                       Map<String, Object> taskContext, Integer iteration, Integer countOfIteration) {
-        SagaEvent sagaEvent = createIterableEvent(sagaTransaction.getId(), parentTypeKey, task, taskContext, iteration, countOfIteration);
-        saveAndSendEvent(sagaTransaction.getTypeKey(), sagaEvent);
-    }
-
-    private void saveAndSendEvent(String txTypeKey, SagaEvent sagaEvent) {
-        sagaEvent.markAsInQueue();
-        sagaEvent = sagaEventRepository.save(sagaEvent);
-        sendEventOnCommitted(txTypeKey, sagaEvent);
+    private void saveAndSendEvents(String txTypeKey, List<SagaEvent> newEvents) {
+        if (newEvents.isEmpty()) {
+            return;
+        }
+        newEvents.forEach(SagaEvent::markAsInQueue);
+        sagaEventRepository.insertAll(newEvents);
+        newEvents.forEach(it -> sendEventOnCommitted(txTypeKey, it));
     }
 
     private SagaEvent createIterableEvent(String sagaTransactionId, String parentTypeKey, SagaTaskSpec task,
@@ -778,6 +780,11 @@ public class SagaServiceImpl implements SagaService {
         Set<String> depends = new HashSet<>(taskKeys);
         depends.removeAll(finished);
         return depends;
+    }
+
+    @Transactional // one transaction for both queries of writeLog
+    public void writeStartLog(SagaEvent sagaEvent, SagaTransaction transaction, SagaTaskSpec taskSpec) {
+        writeLog(sagaEvent, transaction, EVENT_START, taskSpec, sagaEvent.getTaskContext(), sagaEvent.getIteration());
     }
 
     private void writeLog(SagaEvent sagaEvent,
